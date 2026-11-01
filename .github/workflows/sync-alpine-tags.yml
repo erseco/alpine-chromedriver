@@ -1,76 +1,117 @@
 name: Sync Alpine Tags
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/sync-alpine-tags.yml
   schedule:
-    - cron: '0 0 1 * *'
+    - cron: '17 3 1 * *'
   workflow_dispatch:
+
+concurrency:
+  group: sync-alpine-tags
+  cancel-in-progress: false
 
 jobs:
   sync-tags:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
 
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Get Alpine releases
+      - name: Get latest Alpine releases
+        id: releases
+        shell: bash
         run: |
-          echo "Fetching Alpine releases..."
-          ALPINE_RELEASES=$(curl -s https://alpinelinux.org/releases.json \
-            | jq -r '.release_branches[].releases[].version' \
-            | sort -u -V)
-          ALPINE_RELEASES_FORMATTED=$(echo "$ALPINE_RELEASES" | tr '\n' ' ')
-          echo "alpine_releases=$ALPINE_RELEASES_FORMATTED" >> $GITHUB_ENV
+          set -euo pipefail
 
-      - name: Get existing tags
-        run: |
-          git fetch --tags
-          EXISTING_TAGS=$(git tag -l)
-          EXISTING_TAGS_FORMATTED=$(echo "$EXISTING_TAGS" | tr '\n' ' ')
-          echo "existing_tags=$EXISTING_TAGS_FORMATTED" >> $GITHUB_ENV
+          versions="$(
+            curl --fail --silent --show-error --location --retry 3 \
+              https://alpinelinux.org/releases.json |
+              jq -r '
+                if (.release_branches | type) != "array" then
+                  error("Missing release_branches in releases.json")
+                else
+                  [.release_branches[] | .releases[]? | .version
+                   | select(type == "string" and test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))]
+                  | if length == 0 then error("No Alpine releases found") else .[] end
+                end
+              ' |
+              sort -Vu |
+              awk -F. '{ latest[$1 "." $2] = $0 } END { for (branch in latest) print latest[branch] }' |
+              sort -V
+          )"
 
-      - name: Process missing tags
+          if [[ -z "$versions" ]]; then
+            echo "No Alpine versions found" >&2
+            exit 1
+          fi
+
+          echo "Latest patch release for each Alpine branch:"
+          printf '%s\n' "$versions"
+          {
+            echo 'versions<<EOF'
+            printf '%s\n' "$versions"
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create missing tags and dispatch builds
+        id: sync
+        shell: bash
         env:
-          GH_PAT: ${{ secrets.GH_PAT }}
+          GH_TOKEN: ${{ github.token }}
           MIN_VERSION: 3.22.0
+          VERSIONS: ${{ steps.releases.outputs.versions }}
         run: |
-          EXISTING_TAGS_PATTERN=" ${{ env.existing_tags }} "
-          PROCESSED=0
+          set -euo pipefail
 
-          for version in ${{ env.alpine_releases }}; do
-            if [ "$(printf '%s\n%s\n' "$MIN_VERSION" "$version" | sort -V | head -n1)" != "$MIN_VERSION" ]; then
-              echo "Skipping version $version (older than $MIN_VERSION)"
+          new_versions=()
+          skipped=0
+
+          while IFS= read -r version; do
+            [[ -n "$version" ]] || continue
+
+            if [[ "$(printf '%s\n%s\n' "$MIN_VERSION" "$version" | sort -V | head -n 1)" != "$MIN_VERSION" ]]; then
+              echo "Skipping unsupported Alpine version $version"
               continue
             fi
 
-            if [[ "$EXISTING_TAGS_PATTERN" == *" $version "* ]]; then
-              echo "Tag $version already exists, skipping"
+            if git show-ref --tags --verify --quiet "refs/tags/$version"; then
+              echo "Tag already exists: $version"
+              skipped=$((skipped + 1))
               continue
             fi
 
-            echo "Creating new tag: $version"
+            echo "Creating tag $version"
             git tag "$version"
-            git push origin "$version"
+            git push origin "refs/tags/$version"
+            new_versions+=("$version")
+          done <<< "$VERSIONS"
 
-            echo "Triggering build for tag $version"
-            curl -X POST \
-              -H "Accept: application/vnd.github.v3+json" \
-              -H "Authorization: token $GH_PAT" \
-              https://api.github.com/repos/${{ github.repository }}/actions/workflows/build.yml/dispatches \
-              -d '{"ref": "refs/tags/'"$version"'"}'
-
-            PROCESSED=$((PROCESSED+1))
+          # Create all tags before starting builds to prevent older builds from replacing floating tags.
+          for version in "${new_versions[@]}"; do
+            echo "Dispatching build.yml for $version"
+            gh workflow run build.yml --ref "$version"
           done
 
-          echo "Process completed. Created $PROCESSED new tags."
+          echo "created=${#new_versions[@]}" >> "$GITHUB_OUTPUT"
+          echo "skipped=$skipped" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Alpine tag synchronization"
+            echo "- New tags: ${#new_versions[@]}"
+            echo "- Existing tags: $skipped"
+            printf '%s\n' "${new_versions[@]}" | sed '/^$/d; s/^/- Dispatched: /'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Summary
-        run: |
-          echo "# Alpine Tags Synchronization" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- Alpine releases found: $(echo "${{ env.alpine_releases }}" | wc -w)" >> $GITHUB_STEP_SUMMARY
-          echo "- Existing tags: $(echo "${{ env.existing_tags }}" | wc -w)" >> $GITHUB_STEP_SUMMARY
-          echo "- New tags created: $(git tag -l | wc -w) - $(echo "${{ env.existing_tags }}" | wc -w)" >> $GITHUB_STEP_SUMMARY
+      - name: Keep scheduled workflow active
+        if: always() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/sync-alpine-tags.yml/enable"

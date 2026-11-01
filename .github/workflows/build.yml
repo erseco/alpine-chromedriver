@@ -8,6 +8,7 @@ on:
       - '[0-9]+\.[0-9]+\.[0-9]+' # 3.24.1
       - '[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+' # 3.24.1-r1
   pull_request:
+  workflow_dispatch:
 
 jobs:
   buildx:
@@ -29,8 +30,8 @@ jobs:
         id: mainline
         if: ${{ github.ref_type == 'tag' }}
         run: |
-          git fetch origin main --depth=1
-          if git merge-base --is-ancestor origin/main "$GITHUB_SHA"; then
+          git fetch origin main
+          if git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "is_main=true" >> "$GITHUB_OUTPUT"
           else
             echo "is_main=false" >> "$GITHUB_OUTPUT"
@@ -47,6 +48,8 @@ jobs:
             echo "floating_tag=" >> "$GITHUB_OUTPUT"
             echo "minor_tag=" >> "$GITHUB_OUTPUT"
             echo "is_revision=false" >> "$GITHUB_OUTPUT"
+            echo "publish_latest=false" >> "$GITHUB_OUTPUT"
+            echo "publish_minor=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -59,9 +62,22 @@ jobs:
           alpine_tag="${BASH_REMATCH[1]}"
           revision="${BASH_REMATCH[2]:-}"
 
+          # Avoid publishing floating aliases from outdated version or revision tags.
+          minor="${alpine_tag%.*}"
+          latest_tag="$(git tag -l | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(-r[0-9]+)?$' | sort -V | tail -n 1)"
+          latest_minor_tag="$(git tag -l "${minor}.*" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(-r[0-9]+)?$' | sort -V | tail -n 1)"
+
           echo "alpine_tag=$alpine_tag" >> "$GITHUB_OUTPUT"
           echo "image_tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "minor_tag=${alpine_tag%.*}" >> "$GITHUB_OUTPUT"
+          echo "publish_latest=$([[ "$tag" == "$latest_tag" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+          if [[ "$tag" == "$latest_minor_tag" ]]; then
+            echo "minor_tag=$minor" >> "$GITHUB_OUTPUT"
+            echo "publish_minor=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "minor_tag=" >> "$GITHUB_OUTPUT"
+            echo "publish_minor=false" >> "$GITHUB_OUTPUT"
+          fi
 
           if [[ -n "$revision" ]]; then
             echo "floating_tag=$alpine_tag" >> "$GITHUB_OUTPUT"
@@ -84,10 +100,10 @@ jobs:
             type=raw,value=${{ steps.vars.outputs.image_tag }},enable=${{ github.ref_type == 'tag' }}
             # Floating patch alias for revision tags, for example 3.24.1
             type=raw,value=${{ steps.vars.outputs.floating_tag }},enable=${{ steps.vars.outputs.is_revision == 'true' }}
-            # Floating Alpine minor alias, for example 3.24
-            type=raw,value=${{ steps.vars.outputs.minor_tag }},enable=${{ github.ref_type == 'tag' }}
-            # latest only if the tag belongs to main
-            type=raw,value=latest,enable=${{ github.ref_type == 'tag' && steps.mainline.outputs.is_main == 'true' }}
+            # Floating Alpine minor alias only for the newest tag in that minor series
+            type=raw,value=${{ steps.vars.outputs.minor_tag }},enable=${{ github.ref_type == 'tag' && steps.vars.outputs.publish_minor == 'true' }}
+            # latest only for the newest tag that belongs to main
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' && steps.mainline.outputs.is_main == 'true' && steps.vars.outputs.publish_latest == 'true' }}
             # beta on each push to main without a tag
             type=raw,value=beta,enable=${{ github.ref == 'refs/heads/main' }}
 
